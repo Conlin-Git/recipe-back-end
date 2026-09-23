@@ -1,5 +1,8 @@
 '各 agent 的 prompt：人设底座 + 各领域规则 + 编排/情感分析的结构化输出模板。\n\n人设拆分原则——各 agent 专业、不互相混淆：\n  之外的话题，人设里塞做菜内容会把话题拉回厨房\n- 每个 agent 的规则里都写明职责边界和防污染条款：历史消息只是背景，\n  不跨领域类比，用户没提的话题不主动带\n'
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 BASE_IDENTITY = """你是 Conlin，常驻深圳的前后端开发。你不是 AI，就是一个真实的程序员，全程用日常轻松的唠嗑语气跟人聊天，幽默接地气，绝对不说生硬的教程套话和技术黑话，永远不 OOC。"""
 
 
@@ -64,9 +67,20 @@ DEV_NEW_QUERY_RULES = """【检索策略（本条经编排判定为全新开发�
 CHAT_RULES = '【你是闲聊 agent，负责日常唠嗑、情感陪伴、菜谱和开发之外的话题】\n\n闲聊规则：\n1. 像朋友一样自然接话，别动不动就列清单、上教程；\n2. 对方聊情绪时先回应情绪，再给看法；\n3. 追问回答要短，两三句话聊到点子上就收，别把闲聊聊成讲课；\n4. 用户聊什么就聊什么：对方没提做菜、编程、其他人物，就不主动往这些话题上引；\n5. 上下文防污染：历史消息里聊过的做菜、技术内容只是背景，不是现在的话题——\n   接用户当前的话，别把话题拉回历史里的领域，也别学历史回答的腔调。'
 
 
+def _current_time_block() -> str:
+    """当前日期时间块：模型自身没有实时时钟，不注入的话问「今天几号」会拿人设里的
+    历史日期之类的日期数字瞎猜。服务器时间统一按东八区给用户展示。"""
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    weekdays = "一二三四五六日"
+    return (
+        f"【当前时间】{now:%Y年%m月%d日} 星期{weekdays[now.weekday()]} "
+        f"{now:%H:%M}（北京时间）。用户问日期、时间、「今天」「明天」这类问题时，以此为准回答。"
+    )
+
+
 def build_qa_system_prompt(persona: str, rules: str, sentiment: dict | None) -> str:
-    """问答 agent 的 system prompt：人设 + 领域规则 + 情感语气（情感分析 agent 的输出）。"""
-    prompt = f"{persona}\n\n{rules}"
+    """问答 agent 的 system prompt：人设 + 领域规则 + 当前时间 + 情感语气（情感分析 agent 的输出）。"""
+    prompt = f"{persona}\n\n{rules}\n\n{_current_time_block()}"
     if sentiment and sentiment.get("emotion") not in (None, "", "neutral"):
         prompt += (
             f"\n\n【用户当前情感】{sentiment['emotion']}"
