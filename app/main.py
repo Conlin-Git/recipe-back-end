@@ -1,4 +1,5 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
+from starlette.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
@@ -71,7 +72,7 @@ async def startup_event():
 
 # 健康检查接口
 @app.get("/health")
-async def health_check():
+async def health_check(response: Response):
     result = {"status": "ok", "services": {}}
 
     # MySQL状态（错误细节只进服务端日志，不外泄连接信息）
@@ -85,8 +86,8 @@ async def health_check():
 
     # Milvus状态
     try:
-        from app.database.milvus import milvus_client
-        milvus_client.list_collections()
+        from app.database.milvus import check_milvus_data
+        await run_in_threadpool(check_milvus_data)
         result["services"]["milvus"] = "ok"
     except Exception as e:
         print(f"❌ /health Milvus 检查失败：{e}")
@@ -104,4 +105,7 @@ async def health_check():
         print(f"❌ /health Neo4j 检查失败：{e}")
         result["services"]["neo4j"] = "fail"
 
+    if any(state != "ok" for state in result["services"].values()):
+        result["status"] = "degraded"
+        response.status_code = 503
     return result

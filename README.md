@@ -226,7 +226,8 @@ uv sync                                        # 安装依赖（Python ≥ 3.11�
 ```
 
 - 交互式 API 文档：<http://localhost:8000/docs>
-- 健康检查：`GET /health` 返回 MySQL / Milvus / Neo4j 连接状态
+- 健康检查：`GET /health` 返回 MySQL / Milvus / Neo4j 状态；生产环境还检查菜谱、开发书籍、起名集合存在且非空，异常返回 HTTP 503。生产启动不会自动创建缺失的菜谱集合。
+- Milvus 持久化：禁止使用存在元数据快照恢复缺陷的 2.4.13；2.4 系列至少使用 2.4.14。重启验收必须核对业务集合 ID、行数和实际检索，不能只检查端口或 `/healthz`。详见 [Milvus 恢复与验收说明](docs/milvus-recovery.md)。
 - 启动日志会逐项打印各组件连接结果
 - 单 worker 部署：生成任务注册表是进程内 dict；多 worker 需把任务投递改为队列方案（arq/Dramatiq 等）
 
