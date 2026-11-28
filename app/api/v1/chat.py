@@ -66,6 +66,8 @@ async def chat_stream(
     conv = await conv_crud.get_conversation(db, conversation_id, current_user.id)
     if not conv:
         raise BusinessException(404, "会话不存在")
+    # 后续只订阅 Redis，不能让 SSE 的整个生命周期占住 MySQL 连接。
+    await db.close()
     return StreamingResponse(
         stream_service.subscribe(conversation_id, last_id),
         media_type="text/event-stream",

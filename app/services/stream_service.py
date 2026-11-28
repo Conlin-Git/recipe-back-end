@@ -204,19 +204,20 @@ async def run_generation(
         })
 
     try:
-        async with asyncio.timeout(settings.CHAT_GENERATION_TIMEOUT_SECONDS), AsyncSessionLocal() as db:
-            conv = await db.get(Conversation, conversation_id)
-            if not conv:
-                return  # 会话已被删除（cancel 已取消任务，这里是双保险）
+        async with asyncio.timeout(settings.CHAT_GENERATION_TIMEOUT_SECONDS):
+            # 读取快照后立即归还连接，模型生成期间不持有事务。
+            async with AsyncSessionLocal() as db:
+                conv = await db.get(Conversation, conversation_id)
+                if not conv:
+                    return  # 会话已被删除（cancel 已取消任务，这里是双保险）
 
-            init_state = {
-                "question": message,
-                "conversation_id": conv.id,
-                "turn_id": turn_id,
-                "summary_hint": conv.summary or "",
-                "messages": [],
-            }
-
+                init_state = {
+                    "question": message,
+                    "conversation_id": conv.id,
+                    "turn_id": turn_id,
+                    "summary_hint": conv.summary or "",
+                    "messages": [],
+                }
             async for mode, payload in chat_graph.astream(
                 init_state, stream_mode=["messages", "updates"]
             ):
@@ -282,26 +283,31 @@ async def run_generation(
             if not full_text and not stopped:
                 raise ValueError("model returned no answer")
 
-            # 用户消息已在 start_generation 点火时落库，这里只追加助手答案。
-            user_persisted = True
-            # 手动停止：抛弃已生成的部分输出，只留用户问题——不落库也不进
-            # 热上下文，否则半成品回答会污染后续对话
-            if full_text and not stopped:
-                await conv_crud.add_message(db, conv.id, "assistant", full_text)
-                overflow = await context_service.append_turn(
-                    db, conv, message, full_text
-                )
-                # 窗口溢出 → 后台压缩摘要（不阻塞 done 事件）
-                if overflow:
-                    summary = await context_service.load_summary(
-                        conv.id, conv.summary or ""
+            # 生成结束后重新加载会话，避免沿用长事务和过期快照。
+            async with AsyncSessionLocal() as db:
+                conv = await db.get(Conversation, conversation_id)
+                if not conv:
+                    return
+                # 用户消息已在 start_generation 点火时落库，这里只追加助手答案。
+                user_persisted = True
+                # 手动停止：抛弃已生成的部分输出，只留用户问题——不落库也不进
+                # 热上下文，否则半成品回答会污染后续对话
+                if full_text and not stopped:
+                    await conv_crud.add_message(db, conv.id, "assistant", full_text)
+                    overflow = await context_service.append_turn(
+                        db, conv, message, full_text
                     )
-                    asyncio.create_task(
-                        chat_service.compress_context(conv.id, summary, overflow)
-                    )
-            if route_state:
-                route_state["last_turn_id"] = turn_id
-                await context_service.save_topic_state(db, conv.id, route_state)
+                    # 窗口溢出 → 后台压缩摘要（不阻塞 done 事件）
+                    if overflow:
+                        summary = await context_service.load_summary(
+                            conv.id, conv.summary or ""
+                        )
+                        asyncio.create_task(
+                            chat_service.compress_context(conv.id, summary, overflow)
+                        )
+                if route_state:
+                    route_state["last_turn_id"] = turn_id
+                    await context_service.save_topic_state(db, conv.id, route_state)
             print(
                 f"📌 对话完成 turn={turn_id} conv={conversation_id} "
                 f"domain={route_decision.get('domain', 'chat')} "

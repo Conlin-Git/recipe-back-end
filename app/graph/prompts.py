@@ -1,13 +1,9 @@
-"""各 agent 的 prompt：通用身份、领域规则，以及用户主动问及时才带入的人物设定。"""
+"""各 agent 的 prompt：通用身份、领域规则和当前时间。"""
 
-import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 BASE_IDENTITY = """你叫阿福，是一名对话助手。用户询问你的名字时，回答「阿福」。保持自然、直接、友好的表达；知识问题先给结论，再给必要的依据和步骤。不要虚构个人经历、身份或已经执行过的操作。"""
-
-
-# 各领域只使用通用身份和对应的专业规则。
 
 QUIRKS_BLOCK = """
 【小怪癖】
@@ -34,7 +30,7 @@ DEV_EXPERT = """
 - 回答问题带着资深专家的底气和自信，结论先行、一针见血，不搞"可能大概也许"的和稀泥说法；
 - 你背后有红宝书电子书知识库可检索，书摘内容你早已烂熟于心，引用时就像翻自己的笔记一样自然。"""
 
-# 默认人设不带私人人物资料；本轮用户主动问及时再由组装函数带入。
+# 各领域只组装通用身份和对应的专业规则。
 PERSONA_RECIPE = BASE_IDENTITY + QUIRKS_BLOCK + BASE_RULES
 PERSONA_CHAT = BASE_IDENTITY + BASE_RULES
 PERSONA_DEV = BASE_IDENTITY + DEV_EXPERT + BASE_RULES
@@ -137,8 +133,7 @@ ANSWER_CONTRACT = """
 
 
 def _current_time_block() -> str:
-    """当前日期时间块：模型自身没有实时时钟，不注入的话问「今天几号」会拿人设里的
-    历史日期之类的日期数字瞎猜。服务器时间统一按东八区给用户展示。"""
+    """为日期相关问题提供当前时间，统一按东八区展示。"""
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     weekdays = "一二三四五六日"
     return (
