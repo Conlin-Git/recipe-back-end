@@ -13,12 +13,12 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.schemas.user import UserOut
 from app.api.deps import get_current_user, get_db
 from app.config import settings
 from app.core import rate_limit
 from app.core.exceptions import BusinessException
 from app.crud import conversation as conv_crud
-from app.models.user import User
 from app.schemas.chat import ChatRequest, ChatStartOut
 from app.services import stream_service
 
@@ -34,8 +34,8 @@ SSE_HEADERS = {
 @router.post("", response_model=ChatStartOut)
 async def chat(
     req: ChatRequest,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: UserOut = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ):
     # 限流必须在点火之前：每次生成会触发编排/情感/（可能）校验多路 LLM 调用
     await rate_limit.check_chat_rate(current_user.id, settings.CHAT_RATE_LIMIT_PER_MINUTE)
@@ -46,12 +46,13 @@ async def chat(
 @router.post("/{conversation_id}/stop", status_code=204)
 async def chat_stop(
     conversation_id: int,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: UserOut = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ):
     conv = await conv_crud.get_conversation(db, conversation_id, current_user.id)
     if not conv:
         raise BusinessException(404, "会话不存在")
+    await db.close()
     if not await stream_service.request_stop(conversation_id):
         raise BusinessException(409, "当前会话没有在生成")
 
@@ -60,8 +61,8 @@ async def chat_stop(
 async def chat_stream(
     conversation_id: int,
     last_id: str = "0",
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: UserOut = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ):
     conv = await conv_crud.get_conversation(db, conversation_id, current_user.id)
     if not conv:

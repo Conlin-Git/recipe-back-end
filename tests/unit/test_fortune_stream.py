@@ -30,7 +30,7 @@ def test_actual_graph_local_answer_is_emitted_and_persisted_once(ai_result):
             graph = build_graph()
         forbidden = SimpleNamespace(ainvoke=AsyncMock(side_effect=AssertionError("unexpected model call")))
         with patch.object(stream, "chat_graph", graph), patch.object(stream, "AsyncSessionLocal", session), \
-             patch.object(stream, "_emit", emit), patch.object(stream, "redis_client", SimpleNamespace(expire=AsyncMock(), delete=AsyncMock())), \
+             patch.object(stream, "_emit", emit), patch.object(stream, "redis_client", SimpleNamespace(expire=AsyncMock(), eval=AsyncMock(), delete=AsyncMock())), \
              patch.object(stream.conv_crud, "add_message", AsyncMock()) as persist, \
              patch.object(stream.context_service, "append_turn", AsyncMock(return_value=[])), \
              patch.object(stream.context_service, "save_topic_state", AsyncMock()) as save_topic, \
@@ -39,7 +39,7 @@ def test_actual_graph_local_answer_is_emitted_and_persisted_once(ai_result):
             await stream.run_generation(conv.id, 1, "紫微排盘，女，公历1990-05-17 14:30", "test-fortune")
             assert [event["type"] for event in events] == ["meta", "delta", "done"]
             assert events[0]["domain"] == "fortune" and not events[0]["rag"]
-            assert "仅供娱乐" in events[1]["delta"] and "<h2>" in events[1]["html"]
+            assert "仅供娱乐" in events[1]["delta"] and "<h2>" in events[-1]["html"]
             persist.assert_awaited_once()
             assert persist.await_args.args[3] == events[1]["delta"]
             assert save_topic.await_args.args[2]["fortune_facts"]["birth_time"] == "14:30"

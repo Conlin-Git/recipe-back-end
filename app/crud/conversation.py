@@ -1,7 +1,7 @@
 """conversations / messages 表的纯数据库操作。"""
 from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.conversation import Conversation
@@ -19,13 +19,22 @@ async def create_conversation(
     return conv
 
 
-async def list_conversations(db: AsyncSession, user_id: int) -> list[Conversation]:
-    result = await db.execute(
-        select(Conversation)
-        .where(Conversation.user_id == user_id)
-        .order_by(Conversation.updated_at.desc())
-    )
-    return list(result.scalars().all())
+async def list_conversations(
+    db: AsyncSession, user_id: int, *, ids: list[int] | None = None, limit: int | None = None,
+    before_updated_at: datetime | None = None, before_id: int | None = None,
+) -> list[Conversation]:
+    query = select(Conversation).where(Conversation.user_id == user_id)
+    if ids:
+        query = query.where(Conversation.id.in_(ids))
+    if before_updated_at is not None and before_id is not None:
+        query = query.where(or_(
+            Conversation.updated_at < before_updated_at,
+            and_(Conversation.updated_at == before_updated_at, Conversation.id < before_id),
+        ))
+    query = query.order_by(Conversation.updated_at.desc(), Conversation.id.desc())
+    if limit is not None:
+        query = query.limit(limit)
+    return list((await db.scalars(query)).all())
 
 
 async def get_conversation(
@@ -80,12 +89,14 @@ async def add_message(
     return msg
 
 
-async def mark_read(db: AsyncSession, conversation_id: int) -> None:
-    """查看即已读：把 last_read_at 拨到现在，此前的消息都不再算未读。"""
-    conv = await db.get(Conversation, conversation_id)
-    if conv:
-        conv.last_read_at = datetime.now()
-        await db.commit()
+async def mark_read(db: AsyncSession, conversation_id: int, seen_at: datetime | None = None) -> None:
+    seen_at = seen_at or datetime.now()
+    # 较慢返回的旧请求不能覆盖更晚的已读位置。
+    await db.execute(update(Conversation).where(
+        Conversation.id == conversation_id,
+        or_(Conversation.last_read_at.is_(None), Conversation.last_read_at < seen_at),
+    ).values(last_read_at=seen_at))
+    await db.commit()
 
 
 async def latest_message_times(

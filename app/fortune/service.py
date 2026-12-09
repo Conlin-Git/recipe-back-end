@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import shutil
 
+from app.config import settings
+from app.core.workload import WorkLane, cpu_pool
 from app.schemas.fortune import DISCLAIMER, FortuneInput
 from app.fortune.report import build_engine_report, build_brief_report, star_text
 from app.utils.markdown import render_markdown
@@ -13,7 +15,7 @@ ENGINE = Path(__file__).parent / "engine" / "dist" / "runner.cjs"
 SOURCE = "https://github.com/Renhuai123/ziwei-doushu"
 VERSION = "ziwei-a600484-recipe-3"
 BRANCHES = "子丑寅卯辰巳午未申酉戌亥"
-_slots = asyncio.Semaphore(4)
+_charts = WorkLane(settings.FORTUNE_CHART_WORKERS, settings.LOCAL_JOB_CAPACITY)
 
 class FortuneUnavailable(RuntimeError):
     pass
@@ -28,10 +30,12 @@ async def analyze(data: FortuneInput) -> dict:
     node = shutil.which(os.environ.get("FORTUNE_NODE_BINARY", "node"))
     if not node or not ENGINE.is_file():
         raise FortuneUnavailable("排盘服务尚未就绪，请稍后重试")
-    try:
-        await asyncio.wait_for(_slots.acquire(), timeout=2)
-    except TimeoutError as exc:
-        raise FortuneUnavailable("排盘请求较多，请稍后重试") from exc
+    async with _charts.enter():
+        stdout, returncode = await _run_engine(node, data)
+        return await cpu_pool.run(_build_response, data, stdout, returncode)
+
+
+async def _run_engine(node: str, data: FortuneInput) -> tuple[bytes, int]:
     proc = None
     try:
         # Do not inherit API keys or NODE_OPTIONS; use no shell and fixed arguments.
@@ -41,10 +45,8 @@ async def analyze(data: FortuneInput) -> dict:
             stderr=asyncio.subprocess.PIPE, env={"PATH": os.defpath, "LANG": "C.UTF-8"},
         )
         stdout, _ = await asyncio.wait_for(proc.communicate(data.model_dump_json().encode()), timeout=10)
-        result = json.loads(stdout)
-        if proc.returncode or "error" in result:
-            raise ValueError(result.get("error", "出生信息无法排盘，请核对日期与时间"))
-    except (OSError, TimeoutError, json.JSONDecodeError) as exc:
+        return stdout, proc.returncode
+    except (OSError, TimeoutError) as exc:
         raise FortuneUnavailable("排盘服务暂时不可用，请稍后重试") from exc
     finally:
         if proc is not None and proc.returncode is None:
@@ -53,7 +55,15 @@ async def analyze(data: FortuneInput) -> dict:
             except ProcessLookupError:
                 pass
             await proc.wait()
-        _slots.release()
+
+
+def _build_response(data: FortuneInput, stdout: bytes, returncode: int) -> dict:
+    try:
+        result = json.loads(stdout)
+    except (ValueError, UnicodeError) as exc:
+        raise FortuneUnavailable("排盘服务暂时不可用，请稍后重试") from exc
+    if returncode or "error" in result:
+        raise ValueError(result.get("error", "出生信息无法排盘，请核对日期与时间"))
 
     chart = result["chart"]
     palaces = chart["palaces"]

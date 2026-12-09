@@ -56,7 +56,7 @@ from app.services.naming_rag_service import (
 )
 from app.schemas.gaokao import DISCLAIMER, GaokaoGuideInput
 from app.services.gaokao_service import guide as get_gaokao_guide
-from app.agents.gaokao_planner import plan_gaokao
+from app.agents.gaokao_planner import compute_guide
 
 
 # ---------------- 上下文加载 ----------------
@@ -133,7 +133,7 @@ _FOLLOWUP_MARKERS = re.compile(
     r"(刚才|上一条|上面|前面|继续|然后|那|它|这个|那个|这道|这本|怎么|为什么|还有|再说|依赖|配置|改成|补充)"
 )
 _SWITCH_MARKERS = re.compile(r"(换个话题|换一个问题|另外问|顺便问|不聊这个|新问题)")
-_RECIPE_TERMS = re.compile(r"(菜谱|食谱|做法|食材|配料|火候|下锅|炒|煮|炖|烤|蒸|焖|牛肉|鸡|鱼|虾|汤|面条|面食|面粉|炒面|拌面|饭)")
+_RECIPE_TERMS = re.compile(r"(菜谱|食谱|做法|食材|配料|火候|下锅|红烧|卤|炸|煎|炒|煮|炖|烤|蒸|焖|猪肉|五花肉|排骨|猪蹄|牛肉|鸡|鱼|虾|汤|面条|面食|面粉|炒面|拌面|饭)")
 _DEV_TERMS = re.compile(r"(代码|编程|前端|后端|接口|API|Docker|Milvus|MySQL|Redis|数据库|依赖|配置|部署|报错|Python|JavaScript|TypeScript|Vue|React|SQL)", re.I)
 _NAMING_TERMS = re.compile(r"(八字|生辰|取名|起名|姓名评分|名字评分|网名|笔名|人名|命理|五行|喜用神|康熙笔画)")
 _GAOKAO_TERMS = re.compile(r"(高考|志愿|报考|院校|专业组|一分一段|位次|录取线|分数线|选科|本科线)")
@@ -577,8 +577,9 @@ async def gaokao_agent(state: GraphState) -> dict:
             GaokaoAdmission.track == facts["track"], GaokaoAdmission.year <= candidate_year,
             GaokaoAdmission.batch.in_(batch_aliases(facts.get("batch","本科普通批"))),
         ))).scalar_one_or_none()
-        result = await plan_gaokao(db, GaokaoGuideInput(**facts, candidate_year=candidate_year,
-                                                        reference_year=latest or candidate_year, history_years=1))
+    result = await compute_guide(GaokaoGuideInput(
+        **facts, candidate_year=candidate_year, reference_year=latest or candidate_year, history_years=1,
+    ))
     # Keep the LLM context bounded even when the guide matches thousands of groups.
     samples = result.get("recommendations", [])[:12]
     evidence = json.dumps({key: result.get(key) for key in ("profile","summary","warnings","rule_note")} |

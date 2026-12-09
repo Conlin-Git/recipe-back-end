@@ -1,6 +1,7 @@
 """模拟集合丢失和空集合，确保生产不会静默创建或误报健康。"""
 import importlib.util
 import ast
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -65,7 +66,7 @@ def test_all_production_datasets_are_checked(module):
         "recipe_vectors": 50000, "dev_book_chunks": 2166, "naming_knowledge": 1260}
 
 
-@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("failed", [None, "milvus", "redis", "neo4j"])
 def test_health_http_status_reflects_missing_data(failed):
     # 运行真实路由函数；隔离导入，以免测试初始化外部数据库/LLM 客户端。
     from fastapi import FastAPI, Response
@@ -81,15 +82,20 @@ def test_health_http_status_reflects_missing_data(failed):
     source = (Path(__file__).parents[2] / "app/main.py").read_text()
     handler = next(n for n in ast.parse(source).body
                    if isinstance(n, ast.AsyncFunctionDef) and n.name == "health_check")
-    check = Mock(side_effect=RuntimeError("missing data") if failed else None)
-    namespace = {"app": app, "Response": Response, "text": lambda sql: sql,
+    check = Mock(side_effect=RuntimeError("missing data") if failed == "milvus" else None)
+    namespace = {"asyncio": asyncio, "app": app, "Response": Response, "text": lambda sql: sql,
                  "engine": SimpleNamespace(connect=connection),
                  "run_in_threadpool": run_in_threadpool}
     exec(compile(ast.Module(body=[handler], type_ignores=[]), "health_handler", "exec"), namespace)
     with patch.dict("sys.modules", {
         "app.database.milvus": SimpleNamespace(check_milvus_data=check),
-        "app.database.neo4j": SimpleNamespace(neo4j_graph=Mock()),
+        "app.database.neo4j": SimpleNamespace(neo4j_graph=SimpleNamespace(
+            ping=Mock(side_effect=TimeoutError() if failed == "neo4j" else None))),
+        "app.database.redis": SimpleNamespace(redis_client=SimpleNamespace(
+            ping=AsyncMock(side_effect=TimeoutError() if failed == "redis" else None))),
     }), TestClient(app) as client:
         response = client.get("/health")
+    if failed:
+        assert response.json()["services"][failed] == "fail"
     assert response.status_code == (503 if failed else 200)
     assert response.json()["status"] == ("degraded" if failed else "ok")

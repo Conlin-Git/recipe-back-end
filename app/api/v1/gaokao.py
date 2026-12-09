@@ -2,11 +2,11 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.schemas.user import UserOut
 from app.api.deps import get_current_user, get_db
-from app.agents.gaokao_planner import plan_gaokao
+from app.agents.gaokao_planner import compute_guide
 from app.gaokao.regions import CANDIDATE_REGIONS
 from app.models.gaokao import GaokaoAdmission, GaokaoCutoff, GaokaoScoreBand
-from app.models.user import User
 from app.schemas.gaokao import GaokaoCatalogInput, GaokaoCatalogOut, GaokaoGuideInput, GaokaoGuideOut
 from app.services.gaokao_service import SUPPORTED_SCHOOL_PROVINCES, catalog, coverage_snapshot, eligible_admissions
 
@@ -16,18 +16,16 @@ router = APIRouter(prefix="/gaokao", tags=["gaokao"])
 @router.post("/guide", response_model=GaokaoGuideOut)
 async def get_guide(
     data: GaokaoGuideInput,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: UserOut = Depends(get_current_user),
 ):
-    del current_user
-    return await plan_gaokao(db, data)
+    return await compute_guide(data)
 
 
 @router.post("/catalog", response_model=GaokaoCatalogOut)
 async def get_catalog(
     data: GaokaoCatalogInput,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: UserOut = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ):
     del current_user
     return await catalog(db, data)
@@ -35,8 +33,8 @@ async def get_catalog(
 
 @router.get("/catalog", response_model=GaokaoCatalogOut)
 async def get_catalog_default(
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: UserOut = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """给直接打开接口地址的场景提供默认本科目录，避免出现裸 404。"""
     del current_user
@@ -45,8 +43,8 @@ async def get_catalog_default(
 
 @router.get("/coverage")
 async def get_coverage(
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: UserOut = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ):
     del current_user
     return await coverage_snapshot(db)
@@ -54,8 +52,8 @@ async def get_coverage(
 
 @router.get("/options")
 async def get_options(
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: UserOut = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ):
     del current_user
     # 批次线/位次表在录取线导入前也应能驱动指南筛选器。

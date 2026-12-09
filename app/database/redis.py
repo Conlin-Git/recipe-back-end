@@ -1,12 +1,20 @@
-"""Redis 客户端：会话热上下文缓存（最近N轮 + 滚动摘要）。"""
+"""短命令与长时间阻塞的聊天订阅使用独立的 Redis 连接池。"""
 import redis.asyncio as redis
 
 from app.config import settings
 
-redis_client = redis.Redis(
+_options = dict(
     host=settings.REDIS_HOST,
     port=settings.REDIS_PORT,
     db=settings.REDIS_DB,
     password=settings.REDIS_PASSWORD or None,
-    decode_responses=True,  # 直接返回 str，免 decode
+    decode_responses=True,
 )
+
+redis_client = redis.Redis.from_pool(redis.BlockingConnectionPool(
+    **_options, max_connections=settings.REDIS_COMMAND_CONNECTIONS, timeout=5,
+))
+stream_reader = redis.Redis.from_pool(redis.BlockingConnectionPool(
+    **_options, max_connections=settings.REDIS_STREAM_CONNECTIONS,
+    timeout=5, socket_timeout=20, socket_connect_timeout=5,
+))

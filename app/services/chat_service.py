@@ -6,6 +6,7 @@
 - stream_service.subscribe：SSE 订阅（重放 + 跟随）
 本模块保留被其复用的两个支撑函数。
 """
+from datetime import datetime
 import json
 import re
 
@@ -16,7 +17,7 @@ from app.core.exceptions import BusinessException
 from app.crud import conversation as conv_crud
 from app.database.redis import redis_client
 from app.models.conversation import Conversation
-from app.models.user import User
+from app.schemas.user import UserOut
 from app.schemas.chat import ChatRequest
 from app.services import context_service, verify_service
 
@@ -58,7 +59,7 @@ def _parse_summary(text: str) -> str:
 
 
 async def get_or_create_conversation(
-    db: AsyncSession, user: User, req: ChatRequest
+    db: AsyncSession, user: UserOut, req: ChatRequest
 ) -> Conversation:
     if req.conversation_id:
         conv = await conv_crud.get_conversation(db, req.conversation_id, user.id)
@@ -67,7 +68,10 @@ async def get_or_create_conversation(
         return conv
     # 新会话：标题取首条消息前 20 字
     title = req.message.replace("\n", " ")[:20] or "新对话"
-    return await conv_crud.create_conversation(db, user.id, title)
+    conv = Conversation(user_id=user.id, title=title, last_read_at=datetime.now())
+    db.add(conv)
+    await db.flush()
+    return conv
 
 
 async def compress_context(conversation_id: int, old_summary: str, overflow: list[dict]) -> None:

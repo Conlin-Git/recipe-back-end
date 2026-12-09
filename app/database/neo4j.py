@@ -1,4 +1,4 @@
-from neo4j import GraphDatabase
+from neo4j import GraphDatabase, Query
 from app.config import settings
 
 neo4j_driver = None
@@ -7,6 +7,8 @@ neo4j_graph = None
 try:
     neo4j_driver = GraphDatabase.driver(
         settings.NEO4J_URI,
+        connection_acquisition_timeout=5,
+        connection_timeout=3,
         auth=(settings.NEO4J_USER, settings.NEO4J_PASSWORD),
     )
     neo4j_driver.verify_connectivity()
@@ -19,6 +21,10 @@ try:
             with self.driver.session() as session:
                 result = session.run(cypher, params or {})
                 return [record.data() for record in result]
+
+        def ping(self):
+            with self.driver.session() as session:
+                session.run(Query("RETURN 1", timeout=2)).consume()
 
         def refresh_schema(self):
             pass

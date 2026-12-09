@@ -237,66 +237,41 @@ async def test_guide_empty_match_returns_empty_school_list_without_fake_records(
     assert any("没有满足" in warning for warning in result["warnings"])
 
 
-@pytest.mark.asyncio
-async def test_catalog_empty_match_is_a_valid_empty_page_not_not_found():
-    result = await catalog(
-        _EmptyDb(),
-        GaokaoCatalogInput(
-            admission_province="广东",
-            school_provinces=["四川", "广东", "上海"],
-            year=2026,
-            track="物理类",
-            batch="本科",
-        ),
-    )
-    assert result["items"] == []
-    assert result["total"] == 0
-    assert result["page"] == 1
-    assert result["coverage"]["is_full_catalog"] is False
+@pytest.fixture
+def catalog_db():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.models.gaokao import GaokaoAdmission, GaokaoSource
+    engine = create_engine("sqlite://")
+    GaokaoSource.__table__.create(engine)
+    GaokaoAdmission.__table__.create(engine)
+    with Session(engine) as session:
+        class Db:
+            async def execute(self, stmt):
+                return session.execute(stmt)
+        yield Db(), session
+    engine.dispose()
 
 
 @pytest.mark.asyncio
-async def test_catalog_school_minimum_uses_lowest_score_and_worst_rank():
-    class Result:
-        def scalars(self):
-            return self
-
-        def all(self):
-            class Row:
-                university_code = "TJU"
-                university_name = "同济大学"
-                school_province = "上海"
-                year = 2026
-                track = "物理类"
-                batch = "本科普通批"
-                min_score = 634
-                min_rank = 5669
-                record_kind = "group_admit"
-
-            rows = []
-            for score, rank, group in [(655, 1541, "普通本科"), (634, 5669, "医学类"), (643, 3420, "中外合作办学")]:
-                row = Row()
-                row.min_score, row.min_rank, row.group_code = score, rank, group
-                rows.append(row)
-            return rows
-
-    class Db:
-        async def execute(self, _statement):
-            return Result()
-
-    result = await catalog(
-        Db(),
-        GaokaoCatalogInput(
-            admission_province="四川",
-            school_provinces=["上海"],
-            year=2026,
-            track="物理类",
-            batch="本科普通批",
-        ),
-    )
-    assert result["items"][0]["university_name"] == "同济大学"
-    assert result["items"][0]["min_score"] == 634
-    assert result["items"][0]["min_rank"] == 5669
+async def test_catalog_groups_before_paging(catalog_db):
+    from app.models.gaokao import GaokaoAdmission
+    db, session = catalog_db
+    query = GaokaoCatalogInput(admission_province="四川", page_size=1)
+    assert (await catalog(db, query))["total"] == 0
+    for university, group, score, rank in [("同济", "A", 655, 1541), ("同济", "B", 634, 5669),
+                                           ("其他", "A", None, None)]:
+        session.add(GaokaoAdmission(province="四川", school_province=None, university_name=university,
+                    university_code=university, group_code=group, year=2026, track="物理类",
+                    batch="本科普通批", min_score=score, min_rank=rank, source_id=7, verification_status="verified"))
+    session.commit()
+    first = await catalog(db, query)
+    assert first["total"] == 2 and first["coverage"]["eligible_record_count"] == 3
+    school, = first["items"]
+    assert (school["min_score"], school["min_rank"], school["record_count"]) == (634, 5669, 2)
+    assert school["years"] == [2026] and school["tracks"] == ["物理类"]
+    assert (await catalog(db, query.model_copy(update={"page": 2})))["items"][0]["university_name"] == "其他"
+    assert (await catalog(db, query.model_copy(update={"page": 3})))["items"] == []
 
 
 def _school(name, tier, score, gap, majors=1):

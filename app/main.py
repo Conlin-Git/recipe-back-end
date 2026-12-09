@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import FastAPI, Response
 from starlette.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
@@ -44,6 +46,9 @@ app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
 @app.on_event("startup")
 async def startup_event():
     print("\n🚀 服务启动中，检查所有组件连接...")
+
+    from app.fortune.interpretation import open_http_client
+    open_http_client()
 
     # 检查MySQL
     try:
@@ -97,7 +102,7 @@ async def health_check(response: Response):
     try:
         from app.database.neo4j import neo4j_graph
         if neo4j_graph:
-            neo4j_graph.query("RETURN 1")
+            await asyncio.wait_for(run_in_threadpool(neo4j_graph.ping), timeout=3)
             result["services"]["neo4j"] = "ok"
         else:
             result["services"]["neo4j"] = "fail"
@@ -105,7 +110,25 @@ async def health_check(response: Response):
         print(f"❌ /health Neo4j 检查失败：{e}")
         result["services"]["neo4j"] = "fail"
 
+    try:
+        from app.database.redis import redis_client
+        await asyncio.wait_for(redis_client.ping(), timeout=3)
+        result["services"]["redis"] = "ok"
+    except Exception:
+        result["services"]["redis"] = "fail"
+
     if any(state != "ok" for state in result["services"].values()):
         result["status"] = "degraded"
         response.status_code = 503
     return result
+
+
+@app.on_event("shutdown")
+async def close_workload_resources():
+    from app.core.workload import cpu_pool
+    from app.database.redis import redis_client, stream_reader
+    from app.fortune.interpretation import close_http_client
+
+    await close_http_client()
+    await asyncio.gather(redis_client.aclose(), stream_reader.aclose())
+    await cpu_pool.close()

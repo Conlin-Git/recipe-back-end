@@ -105,3 +105,24 @@ gaokao_planner_agent = GaokaoPlannerAgent()
 async def plan_gaokao(db: AsyncSession, data: GaokaoGuideInput) -> dict[str, Any]:
     """兼容函数式调用，供 API 和对话 Agent 共用。"""
     return await gaokao_planner_agent.run(db, data)
+
+
+def _guide_job(data: GaokaoGuideInput) -> dict[str, Any]:
+    import asyncio
+    from app.database.mysql import AsyncSessionLocal, engine
+
+    async def run():
+        try:
+            async with AsyncSessionLocal() as db:
+                return await plan_gaokao(db, data)
+        finally:
+            # 每次任务使用独立事件循环，连接也必须在该循环关闭前释放。
+            await engine.dispose()
+
+    return asyncio.run(run())
+
+
+async def compute_guide(data: GaokaoGuideInput) -> dict[str, Any]:
+    from app.core.workload import cpu_pool
+
+    return await cpu_pool.run(_guide_job, data)

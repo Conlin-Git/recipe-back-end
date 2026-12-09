@@ -18,6 +18,8 @@ graph 事件，已生成的部分输出直接抛弃、只落库
 import asyncio
 import json
 from uuid import uuid4
+from weakref import WeakValueDictionary
+from time import monotonic
 from typing import AsyncGenerator
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,11 +31,12 @@ from app.core.exceptions import BusinessException
 from app.core.tracing import traceable
 from app.crud import conversation as conv_crud
 from app.database.mysql import AsyncSessionLocal
-from app.database.redis import redis_client
+from app.database.redis import redis_client, stream_reader
 from app.graph import chat_graph
 from app.graph.llms import FINAL_ANSWER_TAG
 from app.models.conversation import Conversation
-from app.models.user import User
+from app.models.message import Message
+from app.schemas.user import UserOut
 from app.schemas.chat import ChatRequest
 from app.services import chat_service, context_service
 from app.utils.markdown import render_markdown
@@ -49,6 +52,7 @@ _tasks: dict[int, asyncio.Task] = {}
 
 # 手动停止标记：request_stop 置位，生成循环检查到即协作式退出（finally 清理）
 _stop_requested: set[int] = set()
+_stop_waiters: dict[int, tuple[asyncio.Task, asyncio.Task]] = {}
 
 
 def _stream_key(conversation_id: int) -> str:
@@ -69,11 +73,11 @@ def _client_turn_key(user_id: int, client_turn_id: str) -> str:
 
 async def _emit(conversation_id: int, event: dict) -> None:
     """事件写入流缓冲（单字段 data 存 JSON），并续 TTL（长生成防缓冲先过期）。"""
-    await redis_client.xadd(
-        _stream_key(conversation_id),
-        {"data": json.dumps(event, ensure_ascii=False)},
-    )
-    await redis_client.expire(_stream_key(conversation_id), GEN_TTL_SECONDS)
+    key = _stream_key(conversation_id)
+    async with redis_client.pipeline(transaction=True) as pipe:
+        pipe.xadd(key, {"data": json.dumps(event, ensure_ascii=False)})
+        pipe.expire(key, GEN_TTL_SECONDS)
+        await pipe.execute()
 
 
 async def is_generating(conversation_id: int) -> bool:
@@ -90,12 +94,56 @@ async def generating_flags(conversation_ids: list[int]) -> list[bool]:
         return [bool(v) for v in await pipe.execute()]
 
 
-async def start_generation(
-    db: AsyncSession, user: User, req: ChatRequest
+# 串行化同一轮请求的短启动事务，覆盖无会话 ID 的首次请求重试。
+_start_locks: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDictionary()
+# Redis 离线时补偿操作本身也可能失败。恢复后先补偿再判断幂等命中。
+_failed_setups: dict[tuple, tuple[list[str], str, float]] = {}
+_RELEASE_OWNED = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', unpack(KEYS))
+end
+return 0
+"""
+
+
+async def start_generation(db: AsyncSession, user: UserOut, req: ChatRequest) -> tuple[Conversation, str]:
+    # 按插入时间清理无人重试的补偿记录，避免故障后每个 turn 都常驻内存。
+    now = monotonic()
+    while _failed_setups:
+        oldest = next(iter(_failed_setups))
+        if _failed_setups[oldest][2] > now:
+            break
+        del _failed_setups[oldest]
+    key = _start_key(user.id, req)
+    lock = _start_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        await _retry_start_cleanup(key)
+        return await _start_generation(db, user, req, key)
+
+
+def _start_key(user_id: int, req: ChatRequest) -> tuple:
+    if req.client_turn_id:
+        return user_id, "turn", req.client_turn_id
+    return user_id, "conversation", req.conversation_id
+
+
+async def _retry_start_cleanup(key: tuple) -> None:
+    failed = _failed_setups.get(key)
+    if failed is None:
+        return
+    keys, turn_id, deadline = failed
+    if monotonic() < deadline:
+        await redis_client.eval(_RELEASE_OWNED, len(keys), *keys, turn_id)
+    _failed_setups.pop(key, None)
+
+
+async def _start_generation(
+    db: AsyncSession, user: UserOut, req: ChatRequest, setup_key: tuple
 ) -> tuple[Conversation, str]:
     """点火：防重入 → 建/取会话 → 起后台生成任务 → 立即返回（不等生成）。"""
+    user_id = user.id
     if req.client_turn_id:
-        existing = await redis_client.get(_client_turn_key(user.id, req.client_turn_id))
+        existing = await redis_client.get(_client_turn_key(user_id, req.client_turn_id))
         if existing:
             try:
                 existing_conversation_id, existing_turn_id = str(existing).split(":", 1)
@@ -103,6 +151,8 @@ async def start_generation(
                     db, int(existing_conversation_id), user.id
                 )
                 if existing_conv:
+                    if req.conversation_id is not None and req.conversation_id != existing_conv.id:
+                        raise BusinessException(409, "本次请求标识已用于其他会话")
                     return existing_conv, existing_turn_id
             except (ValueError, TypeError):
                 pass
@@ -112,28 +162,37 @@ async def start_generation(
         existing_turn = await redis_client.get(_turn_key(conv.id, req.client_turn_id))
         if existing_turn:
             return conv, str(existing_turn)
-    acquired = await redis_client.set(_gen_key(conv.id), "1", ex=GEN_TTL_SECONDS, nx=True)
-    if not acquired:
-        raise BusinessException(409, "上一条还在生成中，等它说完吧")
-    # 点火时立即持久化用户问题，生成失败或 Redis 丢失时仍能恢复这一轮。
-    try:
-        await conv_crud.add_message(db, conv.id, "user", req.message)
-    except Exception:
-        await redis_client.delete(_gen_key(conv.id))
-        raise
+    key = _gen_key(conv.id)
+    cleanup_keys = [key]
     if req.client_turn_id:
-        await redis_client.set(
-            _turn_key(conv.id, req.client_turn_id), turn_id, ex=GEN_TTL_SECONDS
-        )
-        await redis_client.set(
-            _client_turn_key(user.id, req.client_turn_id),
-            f"{conv.id}:{turn_id}",
-            ex=GEN_TTL_SECONDS,
-        )
-    # 清掉上一轮的缓冲，保证订阅方从 '0' 重放时拿到的都是本轮事件
-    await redis_client.delete(_stream_key(conv.id))
+        cleanup_keys.extend((_turn_key(conv.id, turn_id), _client_turn_key(user.id, turn_id)))
+    try:
+        acquired = await redis_client.set(key, turn_id, ex=GEN_TTL_SECONDS, nx=True)
+        if not acquired:
+            raise BusinessException(409, "上一条还在生成中，等它说完吧")
+        question = Message(conversation_id=conv.id, role="user", content=req.message)
+        db.add(question)
+        await db.flush()
+        # 新会话与问题在同一个事务内；Redis 准备失败时一起回滚。
+        async with redis_client.pipeline(transaction=True) as pipe:
+            if req.client_turn_id:
+                pipe.set(cleanup_keys[1], turn_id, ex=GEN_TTL_SECONDS)
+                pipe.set(cleanup_keys[2], f"{conv.id}:{turn_id}", ex=GEN_TTL_SECONDS)
+            pipe.delete(_stream_key(conv.id))
+            await pipe.execute()
+        await db.commit()
+    except BusinessException:
+        await db.rollback()
+        raise
+    except BaseException:
+        _failed_setups[setup_key] = (cleanup_keys, turn_id, monotonic() + GEN_TTL_SECONDS)
+        try:
+            await db.rollback()
+        finally:
+            await _retry_start_cleanup(setup_key)
+        raise
     _tasks[conv.id] = asyncio.create_task(
-        run_generation(conv.id, user.id, req.message, turn_id)
+        run_generation(conv.id, user.id, req.message, turn_id, question.id)
     )
     return conv, turn_id
 
@@ -144,21 +203,48 @@ async def request_stop(conversation_id: int) -> bool:
     返回 False 表示该会话没有在跑的任务（已结束/从未生成），调用方据此提示。
     """
     task = _tasks.get(conversation_id)
-    if task is None or task.done() or not await is_generating(conversation_id):
+    stopping = _stop_waiters.get(conversation_id)
+    if stopping is not None and (task is None or stopping[0] is task):
+        await asyncio.shield(stopping[1])
+        return True
+    if task is None or task.done():
         return False
-    _stop_requested.add(conversation_id)
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
-    finally:
-        # 如果创建后尚未执行就被取消，run_generation 的 finally 不会进入。
-        if _tasks.get(conversation_id) is task:
-            _tasks.pop(conversation_id, None)
-            _stop_requested.discard(conversation_id)
-            await redis_client.delete(_gen_key(conversation_id))
+    turn_id = await redis_client.get(_gen_key(conversation_id))
+    # 等 Redis 期间，旧任务可能已经结束，甚至已换成下一轮。
+    if not turn_id or _tasks.get(conversation_id) is not task or task.done():
+        return False
+    stopping = _stop_waiters.get(conversation_id)
+    if stopping is not None and stopping[0] is task:
+        waiter = stopping[1]
+    else:
+        _stop_requested.add(conversation_id)
+        task.cancel()
+        waiter = asyncio.create_task(_finish_stop(conversation_id, task, turn_id))
+        _stop_waiters[conversation_id] = task, waiter
+    # HTTP 请求取消不能中断终态通知和释放生成标记。
+    await asyncio.shield(waiter)
     return True
+
+
+async def _finish_stop(conversation_id: int, task: asyncio.Task, turn_id: str) -> None:
+    try:
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        # 尚未运行就被取消的协程没有机会进入自己的 finally。
+        if _tasks.get(conversation_id) is task:
+            try:
+                await _emit(conversation_id, {
+                    "type": "stopped", "conversation_id": conversation_id, "turn_id": turn_id,
+                })
+            finally:
+                _tasks.pop(conversation_id, None)
+                _stop_requested.discard(conversation_id)
+                await redis_client.eval(_RELEASE_OWNED, 1, _gen_key(conversation_id), turn_id)
+    finally:
+        if _stop_waiters.get(conversation_id) == (task, asyncio.current_task()):
+            _stop_waiters.pop(conversation_id, None)
 
 
 def _chunk_text(chunk) -> str:
@@ -175,15 +261,13 @@ def _chunk_text(chunk) -> str:
 @traceable(run_type="chain", name="run_generation",
            reduce_fn=lambda result: {"finished": result is None})
 async def run_generation(
-    conversation_id: int, user_id: int, message: str, turn_id: str
+    conversation_id: int, user_id: int, message: str, turn_id: str, user_message_id: int | None = None
 ) -> None:
     """后台生成任务：跑图 → 事件进 Redis Stream → 落库 + 热上下文。
 
     与请求生命周期完全无关（独立 db session），客户端断开不影响生成。
     事件序列：meta（编排决策后，rag 可能修正重发）→ delta*N → done / stopped / error。
     """
-    # 用户问题在 start_generation 中已持久化。
-    user_persisted = True
     full_text = ""
     meta_sent = False
     rag_hit = False
@@ -199,8 +283,9 @@ async def run_generation(
             "rag": rag,
             "domain": route_decision.get("domain", "chat"),
             "confidence": route_decision.get("confidence", 0.0),
-            # question 给刷新恢复用：前端可用它补齐本地尚未加载的用户气泡
+            # 重放时使用已提交的消息 ID 与历史合并。
             "question": message,
+            "user_message_id": user_message_id,
         })
 
     try:
@@ -257,7 +342,6 @@ async def run_generation(
                         await _emit(conversation_id, {
                             "type": "delta", "conversation_id": conversation_id,
                             "turn_id": turn_id, "delta": delta,
-                            "html": render_markdown(full_text),
                         })
                     continue
 
@@ -273,7 +357,6 @@ async def run_generation(
                     "conversation_id": conversation_id,
                     "turn_id": turn_id,
                     "delta": delta,
-                    "html": render_markdown(full_text),
                 })
 
             # 编排都没跑到的极端场景（断流等）也要把 meta 补上
@@ -289,7 +372,6 @@ async def run_generation(
                 if not conv:
                     return
                 # 用户消息已在 start_generation 点火时落库，这里只追加助手答案。
-                user_persisted = True
                 # 手动停止：抛弃已生成的部分输出，只留用户问题——不落库也不进
                 # 热上下文，否则半成品回答会污染后续对话
                 if full_text and not stopped:
@@ -317,6 +399,7 @@ async def run_generation(
             # 终态事件：手动停止发 stopped（前端按 done 处理，只落库了用户问题）
             await _emit(conversation_id, {
                 "type": "stopped" if stopped else "done",
+                **({} if stopped else {"html": render_markdown(full_text)}),
                 "conversation_id": conversation_id,
                 "turn_id": turn_id,
             })
@@ -336,13 +419,6 @@ async def run_generation(
         raise
     except Exception as e:
         print(f"❌ 对话生成异常（conv={conversation_id}）：{e}")
-        # 生成失败也尽力把用户消息留下来，别连问题都丢了
-        try:
-            if not user_persisted:
-                async with AsyncSessionLocal() as db:
-                    await conv_crud.add_message(db, conversation_id, "user", message)
-        except Exception:
-            pass
         if isinstance(e, RateLimitError):
             error_message = "模型请求繁忙，请稍后重新发送"
         elif isinstance(e, (TimeoutError, APITimeoutError)):
@@ -356,7 +432,7 @@ async def run_generation(
     finally:
         _tasks.pop(conversation_id, None)
         _stop_requested.discard(conversation_id)
-        await redis_client.delete(_gen_key(conversation_id))
+        await redis_client.eval(_RELEASE_OWNED, 1, _gen_key(conversation_id), turn_id)
 
 
 async def subscribe(conversation_id: int, last_id: str) -> AsyncGenerator[str, None]:
@@ -368,19 +444,18 @@ async def subscribe(conversation_id: int, last_id: str) -> AsyncGenerator[str, N
     key = _stream_key(conversation_id)
     current = last_id or "0"
 
-    # 缓冲和生成标记都没了（TTL 过期或从未生成）→ 直接结束，前端回退拉历史
-    if not await redis_client.exists(key) and not await is_generating(conversation_id):
-        yield SSE_DONE
-        return
-
+    # 已结束的轮次仍可能有未读的终态；用非阻塞 XREAD 读尽剩余事件。
+    block_ms = 15000 if await is_generating(conversation_id) else None
     while True:
-        entries = await redis_client.xread({key: current}, block=15000, count=200)
+        entries = await stream_reader.xread({key: current}, block=block_ms, count=200)
         if not entries:
-            # 阻塞超时：发心跳保活；生成已结束且无新事件可读 → 收尾
-            yield ": ping\n\n"
-            if not await is_generating(conversation_id):
+            if block_ms is None:
                 yield SSE_DONE
                 return
+            yield ": ping\n\n"
+            if not await is_generating(conversation_id):
+                # 心跳超时与终态写入可能交错，结束前再读一次。
+                block_ms = None
             continue
 
         for _stream, messages in entries:
@@ -396,7 +471,15 @@ async def subscribe(conversation_id: int, last_id: str) -> AsyncGenerator[str, N
 
 async def cancel(conversation_id: int) -> None:
     """删除会话时清理：取消生成任务 + 删缓冲和标记。"""
-    task = _tasks.pop(conversation_id, None)
-    if task and not task.done():
-        task.cancel()
-    await redis_client.delete(_stream_key(conversation_id), _gen_key(conversation_id))
+    waiter = _stop_waiters.get(conversation_id)
+    task = _tasks.get(conversation_id)
+    try:
+        if waiter is not None:
+            await asyncio.shield(waiter[1])
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    finally:
+        if task is not None and _tasks.get(conversation_id) is task:
+            _tasks.pop(conversation_id, None)
+        await redis_client.delete(_stream_key(conversation_id), _gen_key(conversation_id))

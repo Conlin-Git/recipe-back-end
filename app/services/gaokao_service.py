@@ -33,7 +33,6 @@ def limited_rank(item):
 
 
 def coverage_counts(rows):
-    image_count=sum(is_image(r) for r in rows)
     return {"verified_record_count": len(rows), "eligible_record_count": len(rows)}
 
 
@@ -321,13 +320,14 @@ async def guide(db: AsyncSession, data: GaokaoGuideInput) -> dict:
     rows = (await db.execute(statement)).scalars().all()
     scoreband_rows = (
         await db.execute(
-            select(GaokaoScoreBand).where(
+            select(GaokaoScoreBand.year, GaokaoScoreBand.score,
+                   GaokaoScoreBand.cumulative_rank, GaokaoScoreBand.source_id).where(
                 GaokaoScoreBand.province == data.admission_province,
                 GaokaoScoreBand.year.in_({row.year for row in rows}),
                 GaokaoScoreBand.track == data.track,
             )
         )
-    ).scalars().all() if rows else []
+    ).all() if rows else []
     scoreband_ranks = {(row.year, row.score): row.cumulative_rank for row in scoreband_rows}
     derived_source_ids = {row.source_id for row in scoreband_rows}
     effective_ranks = {row.id: _effective_rank(row, scoreband_ranks) for row in rows}
@@ -481,11 +481,12 @@ async def guide(db: AsyncSession, data: GaokaoGuideInput) -> dict:
     }
 
 
-def _catalog_coverage(data: GaokaoCatalogInput, rows: list[GaokaoAdmission], total: int) -> dict:
+def _catalog_coverage(data: GaokaoCatalogInput, record_count: int, total: int) -> dict:
     return {
         "selected_school_provinces": data.school_provinces,
         "supported_school_provinces": list(SUPPORTED_SCHOOL_PROVINCES),
-        **coverage_counts(rows),
+        "verified_record_count": record_count,
+        "eligible_record_count": record_count,
         "university_count": total,
         "is_full_catalog": False,
         "note": "院校总表展示已收录的官方投档/录取记录，并标注可复核来源。",
@@ -513,42 +514,55 @@ async def catalog(db: AsyncSession, data: GaokaoCatalogInput) -> dict:
             | GaokaoAdmission.group_name.like(like)
             | GaokaoAdmission.major_name.like(like)
         )
-    rows = (await db.execute(statement)).scalars().all()
-    grouped: dict[tuple[str, str, str | None], list[GaokaoAdmission]] = defaultdict(list)
-    for row in rows:
-        grouped[(row.university_code, row.university_name, row.school_province)].append(row)
-    items = []
-    for (university_code, university_name, school_province), university_rows in grouped.items():
-        latest = max(university_rows, key=lambda row: (row.year, row.min_score or -1))
-        scores = [row.min_score for row in university_rows if row.min_score is not None]
-        ranks = [row.min_rank for row in university_rows if row.min_rank is not None and not limited_rank(row)]
-        items.append(
-            {
-                "university_code": university_code,
-                "university_name": university_name,
-                "school_province": school_province,
-                "latest_year": latest.year,
-                "tracks": sorted({row.track for row in university_rows}),
-                "years": sorted({row.year for row in university_rows}, reverse=True),
-                "record_count": len(university_rows),
-                # 学校维度的“最低分/最低位次”必须取最低门槛：分数取最小值，
-                # 位次取最靠后的值（数值越大越靠后）。此前取反导致同济大学
-                # 634/643/655 被错误聚合成 655，页面与官方口径不一致。
-                "min_score": min(scores) if scores else None,
-                "min_rank": max(ranks) if ranks else None,
-                "data_levels": sorted({"专业录取线" if row.record_kind == "major_admit" else "院校专业组投档/录取线" for row in university_rows}),
-                "data_status": "官方记录",
-            }
-        )
-    items.sort(key=lambda item: (item["min_score"] is None, -(item["min_score"] or -1), item["university_name"]))
-    total = len(items)
-    start = (data.page - 1) * data.page_size
+    admission = GaokaoAdmission
+    identity = (admission.university_code, admission.university_name, admission.school_province)
+    groups = statement.with_only_columns(
+        *identity, func.min(admission.min_score).label("min_score"),
+        func.count().label("record_count"),
+    ).group_by(*identity).subquery()
+    total, record_count = (await db.execute(
+        select(func.count(), func.coalesce(func.sum(groups.c.record_count), 0)).select_from(groups)
+    )).one()
+    keys = groups.c
+    page = select(groups).order_by(
+        keys.min_score.is_(None), keys.min_score.desc(), keys.university_name,
+        keys.university_code, keys.school_province,
+    ).offset((data.page - 1) * data.page_size).limit(data.page_size).subquery()
+    # 仅查询本页学校的明细维度；同校名/代码可能跨地区，空地区也须匹配。
+    details = statement.with_only_columns(
+        *identity, admission.year, admission.track, admission.record_kind,
+        func.max(admission.min_rank).label("min_rank"), page.c.min_score, page.c.record_count,
+    ).join(page, and_(
+        admission.university_code == page.c.university_code,
+        admission.university_name == page.c.university_name,
+        admission.school_province.is_not_distinct_from(page.c.school_province),
+    )).group_by(*identity, admission.year, admission.track, admission.record_kind,
+                page.c.min_score, page.c.record_count).order_by(
+        page.c.min_score.is_(None), page.c.min_score.desc(), admission.university_name,
+        admission.university_code, admission.school_province,
+    )
+    items = {}
+    for row in (await db.execute(details)).all():
+        key = (row.university_code, row.university_name, row.school_province)
+        item = items.setdefault(key, {
+            "university_code": row.university_code, "university_name": row.university_name,
+            "school_province": row.school_province, "record_count": row.record_count,
+            "min_score": row.min_score, "min_rank": None, "tracks": set(), "years": set(),
+            "data_levels": set(), "data_status": "官方记录",
+        })
+        item["tracks"].add(row.track)
+        item["years"].add(row.year)
+        item["data_levels"].add("专业录取线" if row.record_kind == "major_admit" else "院校专业组投档/录取线")
+        if row.min_rank is not None and (item["min_rank"] is None or row.min_rank > item["min_rank"]):
+            item["min_rank"] = row.min_rank
+    for item in items.values():
+        item["years"] = sorted(item["years"], reverse=True)
+        item["latest_year"] = item["years"][0]
+        item["tracks"] = sorted(item["tracks"])
+        item["data_levels"] = sorted(item["data_levels"])
     return {
-        "items": items[start : start + data.page_size],
-        "total": total,
-        "page": data.page,
-        "page_size": data.page_size,
-        "coverage": _catalog_coverage(data, rows, total),
+        "items": list(items.values()), "total": total, "page": data.page,
+        "page_size": data.page_size, "coverage": _catalog_coverage(data, int(record_count), total),
     }
 
 

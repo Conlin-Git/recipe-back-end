@@ -25,8 +25,9 @@ async def get_history(
     if not conv:
         raise BusinessException(404, "会话不存在")
     page = await conv_crud.list_messages_page(db, conversation_id, before_id, limit)
-    # 查看即已读：清掉该会话的未读标记
-    await conv_crud.mark_read(db, conversation_id)
+    # 向上翻旧页时，未展示的新回复须保留未读状态。
+    if before_id is None and page[0]:
+        await conv_crud.mark_read(db, conversation_id, max(m.created_at for m in page[0]))
     return page
 
 

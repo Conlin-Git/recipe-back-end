@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -102,6 +103,15 @@ class Settings(BaseSettings):
     REDIS_PORT: int = 6379
     REDIS_DB: int = 0
     REDIS_PASSWORD: str = ""
+
+    REDIS_COMMAND_CONNECTIONS: int = Field(default=100, ge=1)
+    REDIS_STREAM_CONNECTIONS: int = Field(default=128, ge=1)
+
+    # 每个 API 进程的本地容量，容量包含执行中和等待中的请求。
+    CPU_WORKERS: int = Field(default=2, ge=1)
+    LOCAL_JOB_CAPACITY: int = Field(default=128, ge=1)
+    FORTUNE_CHART_WORKERS: int = Field(default=4, ge=1)
+    FORTUNE_INTERPRET_WORKERS: int = Field(default=16, ge=1)
 
     # 对话防护（成本攻击）
     CHAT_GENERATION_TIMEOUT_SECONDS: float = 180  # 整轮生成上限，防上游阻塞后一直显示生成中

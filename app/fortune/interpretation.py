@@ -1,6 +1,7 @@
 """On-demand AI prose grounded in the local chart and actual online references."""
 import asyncio
 import hashlib
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
 import logging
@@ -10,12 +11,37 @@ from time import monotonic
 import httpx
 
 from app.config import settings
+from app.core.workload import WorkLane
 from app.fortune.reference_format import reference_context, layout_report
 from app.schemas.fortune import DISCLAIMER
 from app.utils.markdown import render_markdown
 
 logger = logging.getLogger(__name__)
-_slots = asyncio.Semaphore(4)
+_interpretations = WorkLane(settings.FORTUNE_INTERPRET_WORKERS, settings.LOCAL_JOB_CAPACITY)
+_http_client: httpx.AsyncClient | None = None
+
+
+def open_http_client():
+    global _http_client
+    _http_client = httpx.AsyncClient(timeout=httpx.Timeout(60, connect=10))
+
+
+async def close_http_client():
+    global _http_client
+    if _http_client is not None:
+        await _http_client.aclose()
+        _http_client = None
+
+
+@asynccontextmanager
+async def _client():
+    if _http_client is not None:
+        yield _http_client
+    else:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=10)) as client:
+            yield client
+
+
 _batch_cache: dict[str, tuple[float, str]] = {}
 UPSTREAM_RAW = "https://raw.githubusercontent.com/Renhuai123/ziwei-doushu/main/lib/ziwei/constants.ts"
 UPSTREAM_PAGE = "https://github.com/Renhuai123/ziwei-doushu/blob/main/lib/ziwei/constants.ts"
@@ -299,14 +325,15 @@ async def interpret(result: dict, question: str = "完整白话解读", *, years
     if missing:
         logger.warning("Fortune AI configuration incomplete: missing=%s", ",".join(missing))
         return {**empty, "error_code": "model_not_configured", "message": "AI 解读服务尚未配置完整，需要管理员补齐模型配置。命盘已保留，重复点击暂时无法恢复。"}
-    try:
-        await asyncio.wait_for(_slots.acquire(), timeout=2)
-    except TimeoutError:
-        return {**empty, "message": "解读请求较多，请稍后重试，命盘已保留。"}
+    async with _interpretations.enter():
+        return await _interpret(result, question, years, empty)
+
+
+async def _interpret(result, question, years, empty):
     started = monotonic()
     phase = "references"
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=10)) as client:
+        async with _client() as client:
             sources, search_status = await online_references(client)
             context = chart_context(result, years, question)
             phase = "model"
@@ -367,5 +394,3 @@ async def interpret(result: dict, question: str = "完整白话解读", *, years
             message = "这次解读内容未通过核对，请重新解读，命盘已保留。"
         logger.warning("Fortune AI unavailable: phase=%s reason=%s http_status=%s elapsed=%.1f", phase, reason, status, monotonic() - started)
         return {**empty, "error_code": reason, "message": message}
-    finally:
-        _slots.release()

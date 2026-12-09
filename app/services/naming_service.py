@@ -2,6 +2,10 @@
 import json
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
+from app.core.workload import cpu_pool
+from app.database.errors import database_error_code
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.naming_run import NamingRun
@@ -24,7 +28,9 @@ async def run(db: AsyncSession, user_id: int, payload: dict, mode: str) -> Namin
     existing = (await db.execute(statement)).scalar_one_or_none()
     if existing:
         return existing
-    result = engine.analyze(user_id, normalized) if mode == "analyze" else engine.score(user_id, normalized)
+    await db.close()
+    calculate = engine.analyze if mode == "analyze" else engine.score
+    result = await cpu_pool.run(calculate, user_id, normalized)
     record = NamingRun(
         user_id=user_id,
         input_fingerprint=fingerprint,
@@ -36,7 +42,16 @@ async def run(db: AsyncSession, user_id: int, payload: dict, mode: str) -> Namin
         result_json=json.dumps(result, ensure_ascii=False, default=str),
     )
     db.add(record)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if database_error_code(exc) != 1062:
+            raise
+        winner = (await db.execute(statement)).scalar_one_or_none()
+        if winner is None:
+            raise
+        return winner
     await db.refresh(record)
     return record
 

@@ -21,7 +21,15 @@ AVATAR_MAX_SIDE = 512
 AVATAR_QUALITY = 85
 
 
-async def update_profile(db: AsyncSession, user: User, data: UserUpdateIn) -> User:
+async def _load_user(db: AsyncSession, user_id: int) -> User:
+    user = await user_crud.get_by_id(db, user_id)
+    if user is None:
+        raise BusinessException(401, "用户不存在")
+    return user
+
+
+async def update_profile(db: AsyncSession, user_id: int, data: UserUpdateIn) -> User:
+    user = await _load_user(db, user_id)
     if data.nickname is not None:
         user.nickname = data.nickname
     if data.email is not None:
@@ -44,10 +52,12 @@ def _compress_avatar(content: bytes) -> bytes:
     return out.getvalue()
 
 
-async def save_avatar(db: AsyncSession, user: User, file: UploadFile) -> User:
+async def save_avatar(db: AsyncSession, user_id: int, file: UploadFile) -> User:
     if (file.content_type or "") not in ALLOWED_TYPES:
         raise BusinessException(400, "仅支持 jpg/png/webp 格式头像")
-    content = await file.read()
+    if file.size is not None and file.size > MAX_AVATAR_SIZE:
+        raise BusinessException(400, "头像大小不能超过 10MB")
+    content = await file.read(MAX_AVATAR_SIZE + 1)
     if len(content) > MAX_AVATAR_SIZE:
         raise BusinessException(400, "头像大小不能超过 10MB")
 
@@ -57,6 +67,7 @@ async def save_avatar(db: AsyncSession, user: User, file: UploadFile) -> User:
     except Exception:
         raise BusinessException(400, "图片解析失败，请换一张试试")
 
+    user = await _load_user(db, user_id)
     AVATAR_DIR.mkdir(parents=True, exist_ok=True)
     filename = f"{user.id}_{uuid.uuid4().hex[:8]}.jpg"
     (AVATAR_DIR / filename).write_bytes(compressed)

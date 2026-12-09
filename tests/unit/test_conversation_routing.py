@@ -3,6 +3,8 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from app.graph import nodes
 from app.graph.nodes import _heuristic_route, _parse_json
 
@@ -121,4 +123,25 @@ def test_router_failure_uses_current_recipe_evidence():
     with patch.object(nodes, "router_llm", SimpleNamespace(ainvoke=AsyncMock(side_effect=ValueError("test failure")))):
         result = asyncio.run(nodes.orchestrator_node(naming_context("油焖大虾怎么做")))
     assert result["route"]["domain"] == "recipe"
+    assert result["route"]["needs_rag"] is True
+
+
+@pytest.mark.parametrize("question", ["红烧肉怎么做", "红烧猪蹄怎么做", "五花肉怎么做", "煎蛋怎么做"])
+@pytest.mark.parametrize("previous_domain", ["chat", "naming", "dev", "fortune"])
+def test_common_recipe_questions_still_search_when_router_fails(question, previous_domain):
+    state = naming_context(question)
+    state["topic_state"]["domain"] = previous_domain
+    with patch.object(nodes, "router_llm", SimpleNamespace(ainvoke=AsyncMock(side_effect=ValueError("test failure")))):
+        result = asyncio.run(nodes.orchestrator_node(state))
+    assert result["route"]["domain"] == "recipe"
+    assert result["route"]["needs_rag"] is True
+    assert result["route"]["retrieval_query"] == question
+    assert nodes.pick_agent(result) == "recipe_agent"
+
+
+def test_red_braised_pork_overrides_stale_model_domain():
+    result = route_with_model(naming_context("红烧肉怎么做"), domain="naming", intent_type="followup",
+                              topic_action="continue", needs_rag=False, retrieval_query="给孩子取名")
+    assert result["route"]["domain"] == "recipe"
+    assert result["route"]["retrieval_query"] == "红烧肉怎么做"
     assert result["route"]["needs_rag"] is True

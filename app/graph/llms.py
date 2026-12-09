@@ -9,8 +9,11 @@ RAG 检索/校验/embedding 仍用 rag_service / verify_service 里的 OpenAI SD
 客户端（带 LangSmith wrap），不在此处重复建设。
 """
 from langchain_openai import ChatOpenAI
+from langchain_core.callbacks import AsyncCallbackHandler
+from langchain_core.runnables import RunnableConfig, RunnableLambda
+from langchain_core.runnables.config import merge_configs
 from langgraph.constants import TAG_NOSTREAM
-from openai import RateLimitError
+from openai import APIConnectionError, RateLimitError
 
 from app.config import settings
 
@@ -30,8 +33,8 @@ _primary_answer_llm = ChatOpenAI(
     extra_body=_extra_body,
 )
 
-# 主模型限流时使用现有硅基流动配置。只兜底 429（发生于首个 token 之前），
-# 不重放已输出一半的回答，避免超时后将两份答案拼在一起。
+# 主模型限流或网络超时、且尚未输出内容时，使用现有硅基流动配置。
+# 已输出一半的回答不能重放，避免把两份答案拼在一起。
 _fallback_answer_llm = (
     ChatOpenAI(
         model=settings.SILICONFLOW_LLM_MODEL,
@@ -47,12 +50,39 @@ _fallback_answer_llm = (
 )
 
 
+class _AnswerOutputTracker(AsyncCallbackHandler):
+    """每次调用独立记录流式文本，避免超时兜底重放已经透出的回答。"""
+
+    run_inline = True
+
+    def __init__(self):
+        self.started = False
+
+    async def on_llm_new_token(self, token: str, **kwargs):
+        if token:
+            self.started = True
+
+
 def create_answer_llm(tools=None):
     primary = _primary_answer_llm.bind_tools(tools) if tools else _primary_answer_llm
     if _fallback_answer_llm is None:
         return primary
     fallback = _fallback_answer_llm.bind_tools(tools) if tools else _fallback_answer_llm
-    return primary.with_fallbacks([fallback], exceptions_to_handle=(RateLimitError,))
+
+    async def invoke(messages, config: RunnableConfig, **kwargs):
+        tracker = _AnswerOutputTracker()
+        try:
+            return await primary.ainvoke(
+                messages, config=merge_configs(config, {"callbacks": [tracker]}), **kwargs
+            )
+        except (RateLimitError, APIConnectionError):
+            # APITimeoutError 也是 APIConnectionError。ainvoke 内部同样会流式
+            # 发 token，不能直接用 with_fallbacks 无条件重试整份回答。
+            if tracker.started:
+                raise
+            return await fallback.ainvoke(messages, config=config, **kwargs)
+
+    return RunnableLambda(invoke, name="answer_with_fallback")
 
 
 answer_llm = create_answer_llm()

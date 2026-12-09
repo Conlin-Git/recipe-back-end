@@ -46,7 +46,7 @@ def test_same_input_caches_generation_and_scoring_separately():
             record.id = len(records) + 1
             record.created_at = datetime(2026, 1, 1)
             records.append(record)
-        db = SimpleNamespace(execute=execute, add=add, commit=AsyncMock(), refresh=AsyncMock())
+        db = SimpleNamespace(execute=execute, close=AsyncMock(), add=add, commit=AsyncMock(), refresh=AsyncMock())
         payload = {'birth_date': '1990-01-01', 'birth_time': '08:00', 'surname': '陈', 'name': '陈清'}
         generated = await naming_service.run(db, 7, payload, 'analyze')
         scored = await naming_service.run(db, 7, payload, 'score')
@@ -62,3 +62,21 @@ def test_same_input_caches_generation_and_scoring_separately():
         assert await naming_service.run(db, 7, payload, 'score') is scored
         assert db.commit.await_count == 2
     asyncio.run(check())
+
+
+@pytest.mark.asyncio
+async def test_concurrent_insert_reuses_winning_run():
+    from unittest.mock import AsyncMock, Mock
+    from sqlalchemy.exc import IntegrityError
+    from app.services import naming_service
+
+    winner = object()
+    db = Mock()
+    db.execute = AsyncMock(side_effect=[Mock(scalar_one_or_none=lambda: None),
+                                        Mock(scalar_one_or_none=lambda: winner)])
+    db.commit = AsyncMock(side_effect=IntegrityError("", {}, Exception(1062, "duplicate")))
+    db.close = AsyncMock()
+    db.rollback = AsyncMock()
+    payload = {"birth_date": "1990-01-01", "birth_time": "08:00", "name": "陈清"}
+    assert await naming_service.run(db, 7, payload, "score") is winner
+    db.rollback.assert_awaited_once()
